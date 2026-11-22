@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (  # noqa: E501
     triton_scaled_mm,
@@ -12,13 +15,17 @@ from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     convert_to_channelwise,
 )
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.triton_utils import triton
+from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 from .BlockScaledMMLinearKernel import (
     Fp8BlockScaledMMLinearKernel,
 )
 from .cutlass import CutlassInt8ScaledMMLinearKernel
+from .flashinfer import FlashInferFP8ScaledMMLinearKernel
 from .ScaledMMLinearKernel import (
     FP8ScaledMMLinearKernel,
     FP8ScaledMMLinearLayerConfig,
@@ -173,6 +180,178 @@ class TritonFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             A, B, scale_a=As, scale_b=Bs, out_dtype=out_dtype, bias=bias
         )
         return out.view(*output_shape)
+
+
+# Largest batch the small-M tiles take; above it FlashInfer is faster on DGX Spark.
+_FP8_SMALL_M_MAX = 64
+
+
+def fp8_small_m_scaled_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    out_dtype: torch.dtype,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Per-tensor FP8 `a @ b` for at most `_FP8_SMALL_M_MAX` rows of `a`.
+
+    One tile covers every row, so each weight byte is read once, and 16-column
+    tiles with deep K pipelining keep enough loads in flight to stream them.
+    """
+    block_m = max(16, triton.next_power_of_2(a.shape[0]))
+    return triton_scaled_mm(
+        a,
+        b,
+        scale_a,
+        scale_b,
+        out_dtype,
+        bias,
+        block_size_m=block_m,
+        block_size_n=16,
+        block_size_k=512,
+        use_heuristic=False,
+        num_stages={16: 5, 32: 4, 64: 3}[block_m],
+    )
+
+
+class _Fp8SmallMTiles(VllmJitKernel["_Fp8SmallMTiles.CompileKey"]):
+    """Compiles the small-M tiles before serving by running them once.
+
+    Besides the tile height, Triton specializes a launch on integer arguments
+    that equal 1 or are divisible by 16: M, and N, which is also the output's
+    row stride (K is always a multiple of 16 here). Layers register before
+    their weights load and cannot tell yet whether they have a bias, so both
+    are compiled.
+    """
+
+    @dataclass(frozen=True, slots=True)
+    class CompileKey:
+        m: int
+        n_aligned: bool
+        out_dtype: torch.dtype
+        has_bias: bool
+
+    def get_warmup_keys(
+        self, *, n_aligned: bool, out_dtype: torch.dtype
+    ) -> list[CompileKey]:
+        # M = 1, another M and a multiple of 16 for each tile height.
+        return [
+            self.CompileKey(m, n_aligned, out_dtype, has_bias)
+            for m in (1, 2, 16, 17, 32, 33, 64)
+            for has_bias in (False, True)
+        ]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        if compile_key in self._compiled_cache:
+            return
+        n = 16 if compile_key.n_aligned else 24
+        fp8 = current_platform.fp8_dtype()
+        a = torch.zeros((compile_key.m, 512), dtype=fp8, device="cuda")
+        b = torch.zeros((n, 512), dtype=fp8, device="cuda").t()
+        scale = torch.ones((1, 1), dtype=torch.float32, device="cuda")
+        bias = (
+            torch.zeros(n, dtype=compile_key.out_dtype, device="cuda")
+            if compile_key.has_bias
+            else None
+        )
+        fp8_small_m_scaled_mm(a, b, scale, scale, compile_key.out_dtype, bias)
+        self._compiled_cache[compile_key] = True
+
+
+_FP8_SMALL_M_TILES = _Fp8SmallMTiles()
+
+
+def _fp8_small_m_or_flashinfer_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    out_dtype: torch.dtype,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    if 0 < a.shape[0] <= _FP8_SMALL_M_MAX:
+        return fp8_small_m_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
+    return flashinfer_scaled_fp8_mm(a, b, scale_a, scale_b, out_dtype, bias)
+
+
+def _fp8_small_m_or_flashinfer_mm_fake(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    out_dtype: torch.dtype,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    return torch.empty((a.shape[0], b.shape[1]), dtype=out_dtype, device=a.device)
+
+
+# An op, so the batch-size dispatch happens per call rather than being traced.
+direct_register_custom_op(
+    "fp8_small_m_or_flashinfer_mm",
+    _fp8_small_m_or_flashinfer_mm,
+    fake_impl=_fp8_small_m_or_flashinfer_mm_fake,
+)
+_fp8_small_m_or_flashinfer_mm_op = eager_bypass_custom_op(
+    "fp8_small_m_or_flashinfer_mm", _fp8_small_m_or_flashinfer_mm
+)
+
+
+class TritonSmallMFP8ScaledMMLinearKernel(FlashInferFP8ScaledMMLinearKernel):
+    """FlashInfer's per-tensor FP8 GEMM, with small-M Triton tiles for
+    decode-sized batches on DGX Spark (SM 12.1)."""
+
+    def __init__(
+        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
+    ) -> None:
+        super().__init__(c, layer_param_names)
+        # Here rather than after weight loading, which loaders that restore
+        # already-processed weights skip.
+        _FP8_SMALL_M_TILES.register_warmup(
+            n_aligned=c.weight_shape[0] % 16 == 0, out_dtype=c.out_dtype
+        )
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        supported, reason = super().is_supported(compute_capability)
+        if not supported:
+            return supported, reason
+        if FlashInferFP8ScaledMMLinearKernel.__name__ in envs.VLLM_DISABLED_KERNELS:
+            return False, "falls back to FlashInfer, whose kernel is disabled."
+        if not current_platform.is_device_capability(121):
+            return False, "is tuned for DGX Spark (SM 12.1) only."
+        if envs.VLLM_BATCH_INVARIANT:
+            return False, "is not batch invariant."
+        return True, None
+
+    @classmethod
+    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+        can_implement, reason = super().can_implement(c)
+        if not can_implement:
+            return can_implement, reason
+        # Both operands are contiguous along K. If K is not a multiple of 16
+        # Triton cannot vectorize the loads, and the tiles get many times
+        # slower than FlashInfer.
+        _, k = c.weight_shape
+        if k % 16 != 0:
+            return False, f"requires K divisible by 16, received K={k}."
+        return True, None
+
+    def apply_scaled_mm(
+        self,
+        *,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+        output_shape: list,
+    ) -> torch.Tensor:
+        output = _fp8_small_m_or_flashinfer_mm_op(A, B, As, Bs, out_dtype, bias)
+        return output.view(*output_shape)
 
 
 class TritonFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
