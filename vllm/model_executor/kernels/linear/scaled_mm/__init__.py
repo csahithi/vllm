@@ -41,6 +41,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
 from vllm.model_executor.kernels.linear.scaled_mm.triton import (
     TritonFP8ScaledMMLinearKernel,
     TritonInt8ScaledMMLinearKernel,
+    TritonSmallMFP8ScaledMMLinearKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
     XPUFp8BlockScaledMMKernel,
@@ -68,6 +69,7 @@ __all__ = [
     "ROCmFP8ScaledMMLinearKernel",
     "TritonFP8ScaledMMLinearKernel",
     "TritonInt8ScaledMMLinearKernel",
+    "TritonSmallMFP8ScaledMMLinearKernel",
     "ZentorchInt8ScaledMMLinearKernel",
     "Fp8BlockScaledMMLinearKernel",
     "CPUFp8BlockScaledMMKernel",

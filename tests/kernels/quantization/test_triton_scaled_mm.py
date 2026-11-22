@@ -177,3 +177,31 @@ def test_scaled_mm_td_matches_plain(M, N, K, in_dtype, use_scalar_scale_a, use_b
     out_plain = triton_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, use_td=False)
     out_td = triton_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, use_td=True)
     torch.testing.assert_close(out_td, out_plain, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(89),
+    reason="FP8 tensor-core MMA needs CUDA SM89+",
+)
+@pytest.mark.parametrize("M", [1, 7, 16, 24, 33, 64])
+@pytest.mark.parametrize("N,K", [(24, 128), (1040, 768), (4096, 5120)])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_fp8_small_m_scaled_mm(M, N, K, use_bias):
+    """The decode-sized tiles cover every token in one tile; check each tile
+    height, N and K that leave partial tiles, and the fused bias against an FP32
+    reference."""
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+        fp8_small_m_scaled_mm,
+    )
+
+    set_random_seed(0)
+    fp8 = current_platform.fp8_dtype()
+    a = (0.25 * torch.rand((M, K), dtype=torch.float32, device=device)).to(fp8)
+    w = (0.25 * torch.rand((N, K), dtype=torch.float32, device=device)).to(fp8)
+    scale_a = torch.rand((1, 1), device=device)
+    scale_b = torch.rand((1, 1), device=device)
+    bias = torch.rand((N,), dtype=torch.bfloat16, device=device) if use_bias else None
+
+    out = fp8_small_m_scaled_mm(a, w.t(), scale_a, scale_b, torch.bfloat16, bias)
+    ref = torch_scaled_mm(a, w.t(), scale_a, scale_b, torch.bfloat16, bias)
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
