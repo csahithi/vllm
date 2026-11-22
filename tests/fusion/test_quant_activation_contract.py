@@ -59,6 +59,9 @@ from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
     Int8ScaledMMLinearKernel,
     Int8ScaledMMLinearLayerConfig,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+    TritonSmallMFP8ScaledMMLinearKernel,
+)
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
@@ -78,6 +81,7 @@ SUPPORTING = {
     CutlassFP8ScaledMMLinearKernel,
     CutlassFp8BlockScaledMMKernel,
     FlashInferFP8ScaledMMLinearKernel,
+    TritonSmallMFP8ScaledMMLinearKernel,
     FlashInferCuteDslNvFp4LinearKernel,
     FlashInferCutlassNvFp4LinearKernel,
     PerTensorTorchFP8ScaledMMLinearKernel,

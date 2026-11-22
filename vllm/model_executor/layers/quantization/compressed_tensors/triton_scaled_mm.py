@@ -203,6 +203,7 @@ def triton_scaled_mm(
     use_td: bool | None = None,
     azp_adj: torch.Tensor | None = None,
     azp: torch.Tensor | None = None,
+    num_stages: int | None = None,
 ) -> torch.Tensor:
     M, K = input.shape
     N = weight.shape[1]
@@ -300,6 +301,7 @@ def triton_scaled_mm(
         BLOCK_SIZE_SCALE_B=block_size_sb,
         USE_TD=use_td,
         B_T=b_t,
+        **({} if num_stages is None else {"num_stages": num_stages}),
     )
 
     return result.to(out_dtype)
