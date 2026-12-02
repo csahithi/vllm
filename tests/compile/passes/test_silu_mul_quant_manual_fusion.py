@@ -231,10 +231,9 @@ def test_manual_fusion_fp8_dynamic_128_with_cutlass_block_linear(
         pytest.skip("kFp8Dynamic128Sym fusion not available")
 
     dtype = torch.bfloat16
-    g = torch.Generator(device="cuda").manual_seed(0)
-    x = torch.randn(
-        num_tokens, hidden_size * 2, generator=g, device="cuda", dtype=dtype
-    )
+    # TestFP8Layer draws its weights and block scales from the global RNG.
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens, hidden_size * 2, device="cuda", dtype=dtype)
 
     config = VllmConfig(
         compilation_config=CompilationConfig(custom_ops=["none"]),
