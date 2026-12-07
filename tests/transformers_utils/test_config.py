@@ -517,8 +517,8 @@ def test_safetensors_metadata_of_repo_without_safetensors():
 
 
 def test_safetensors_metadata_hub_failure_skips_per_file_reads():
-    """A failing Hub would fail every per-file header read too, so go straight
-    to the local cache instead."""
+    """Per-file header reads take minutes on a degraded Hub, so a Hub error other
+    than NotASafetensorsRepoError goes straight to the local cache."""
     from huggingface_hub.errors import LocalEntryNotFoundError
 
     api = SimpleNamespace(
