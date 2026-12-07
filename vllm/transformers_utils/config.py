@@ -1631,11 +1631,6 @@ def get_safetensors_params_metadata(
                 huggingface_hub.errors.OfflineModeIsEnabled,
             ),
         )
-        return {
-            param_name: asdict(info)
-            for file_mt in repo_mt.files_metadata.values()
-            for param_name, info in file_mt.tensors.items()
-        }
     except huggingface_hub.errors.NotASafetensorsRepoError:
         # `get_safetensors_metadata` only looks for `model.safetensors` and its
         # index, so older checkpoints naming their weights differently land here
@@ -1644,6 +1639,12 @@ def get_safetensors_params_metadata(
             return metadata
     except Exception:
         pass
+    else:
+        return {
+            param_name: asdict(info)
+            for file_mt in repo_mt.files_metadata.values()
+            for param_name, info in file_mt.tensors.items()
+        }
 
     # Hub fetch failed (e.g. 429, network unreachable). Fall back to the
     # local HF cache: weights may already be cached from a prior run, and
