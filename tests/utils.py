@@ -1909,10 +1909,13 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
             else:
                 # After setpgrp(), the child's pgid equals its pid
                 pgid = pid
-                _pid, _exitcode = os.waitpid(pid, 0)
-                # kill all child processes - but they may already have exited cleanly
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(pgid, signal.SIGTERM)
+                try:
+                    _pid, _exitcode = os.waitpid(pid, 0)
+                finally:
+                    # Kill all child processes, also when the test times out
+                    # while waiting; they may already have exited cleanly.
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(pgid, signal.SIGTERM)
                 if _exitcode != 0:
                     # Try to read the exception from the child process
                     exc_info = {}
