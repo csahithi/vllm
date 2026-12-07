@@ -1417,28 +1417,6 @@ def try_get_generation_config(
             return None
 
 
-def try_get_safetensors_metadata(
-    model: str,
-    *,
-    revision: str | None = None,
-):
-    get_safetensors_metadata_partial = partial(
-        hf_api().get_safetensors_metadata, model, revision=revision
-    )
-
-    try:
-        return with_retry(
-            get_safetensors_metadata_partial,
-            "Error retrieving safetensors",
-            fatal_errors=(
-                huggingface_hub.errors.NotASafetensorsRepoError,
-                huggingface_hub.errors.OfflineModeIsEnabled,
-            ),
-        )
-    except Exception:
-        return None
-
-
 def try_get_tokenizer_config(
     pretrained_model_name_or_path: str | os.PathLike,
     trust_remote_code: bool,
@@ -1644,19 +1622,28 @@ def get_safetensors_params_metadata(
     if (model_path := Path(model)).exists():
         return _read_safetensors_metadata_in_dir(model_path)
 
-    repo_mt = try_get_safetensors_metadata(model, revision=revision)
-    if repo_mt and (files_mt := repo_mt.files_metadata):
+    try:
+        repo_mt = with_retry(
+            partial(hf_api().get_safetensors_metadata, model, revision=revision),
+            "Error retrieving safetensors",
+            fatal_errors=(
+                huggingface_hub.errors.NotASafetensorsRepoError,
+                huggingface_hub.errors.OfflineModeIsEnabled,
+            ),
+        )
         return {
             param_name: asdict(info)
-            for file_mt in files_mt.values()
+            for file_mt in repo_mt.files_metadata.values()
             for param_name, info in file_mt.tensors.items()
         }
-
-    # `get_safetensors_metadata` only looks for `model.safetensors` and its
-    # index, so older checkpoints naming their weights differently land here
-    # even though their headers are perfectly readable.
-    if metadata := _read_safetensors_metadata_in_repo(model, revision=revision):
-        return metadata
+    except huggingface_hub.errors.NotASafetensorsRepoError:
+        # `get_safetensors_metadata` only looks for `model.safetensors` and its
+        # index, so older checkpoints naming their weights differently land here
+        # even though their headers are perfectly readable.
+        if metadata := _read_safetensors_metadata_in_repo(model, revision=revision):
+            return metadata
+    except Exception:
+        pass
 
     # Hub fetch failed (e.g. 429, network unreachable). Fall back to the
     # local HF cache: weights may already be cached from a prior run, and

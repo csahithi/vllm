@@ -11,7 +11,7 @@ from vllm.config import ModelConfig
 from vllm.model_executor.models.transformers.base import Base as TransformersBase
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.transformers_utils.config import try_get_safetensors_metadata
+from vllm.transformers_utils.repo_utils import hf_api
 
 from ..registry import _MULTIMODAL_EXAMPLE_MODELS, HF_EXAMPLE_MODELS
 
@@ -313,7 +313,7 @@ def test_bailing_vl_mapper_handles_module_and_parameter_names():
 
 def create_repo_dummy_weights(repo: str) -> Iterable[tuple[str, torch.Tensor]]:
     """Create weights from safetensors checkpoint metadata."""
-    metadata = try_get_safetensors_metadata(repo)
+    metadata = hf_api().get_safetensors_metadata(repo)
     weight_names = list(metadata.weight_map.keys())
     with torch.device("meta"):
         return ((name, torch.empty(0)) for name in weight_names)

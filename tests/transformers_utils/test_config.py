@@ -516,6 +516,27 @@ def test_safetensors_metadata_of_repo_without_safetensors():
     get_safetensors_metadata.assert_called_once()
 
 
+def test_safetensors_metadata_hub_failure_skips_per_file_reads():
+    """A failing Hub would fail every per-file header read too, so go straight
+    to the local cache instead."""
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    api = SimpleNamespace(
+        get_safetensors_metadata=MagicMock(side_effect=TimeoutError("timed out")),
+        list_repo_files=MagicMock(),
+        snapshot_download=MagicMock(side_effect=LocalEntryNotFoundError("no cache")),
+    )
+
+    with (
+        patch.object(config_module, "hf_api", lambda: api),
+        patch("vllm.transformers_utils.repo_utils.time.sleep"),
+    ):
+        assert get_safetensors_params_metadata("some/model") == {}
+
+    api.list_repo_files.assert_not_called()
+    api.snapshot_download.assert_called_once()
+
+
 def test_safetensors_metadata_of_repo_with_a_nonstandard_file_name():
     """`get_safetensors_metadata` only knows `model.safetensors` and its index,
     so older checkpoints are read through the file listing instead."""
