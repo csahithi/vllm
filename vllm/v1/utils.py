@@ -606,6 +606,9 @@ def _shutdown_subprocesses(
         )
     for pid in remaining_pids:
         kill_process_tree(pid)
+    for proc in procs:
+        if proc.is_alive():
+            proc.join()
 
     logger.debug_once("[shutdown] Subprocess manager: complete")
 
@@ -772,6 +775,11 @@ def shutdown(procs: list[BaseProcess], timeout: float | None = None) -> None:
             pid,
         )
         kill_process_tree(pid)
+    # SIGKILL is asynchronous: return only once the processes are gone, so that
+    # their resources (e.g. GPU memory) are free for whatever runs next.
+    for proc in procs:
+        if proc.is_alive():
+            proc.join()
 
     logger.debug_once("[shutdown] Process manager: complete")
 
