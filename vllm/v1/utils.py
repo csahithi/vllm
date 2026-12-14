@@ -42,6 +42,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Bound on waiting for SIGKILLed processes to exit, e.g. if stuck in the driver.
+_KILLED_PROCESS_EXIT_TIMEOUT_S = 60.0
+
 T = TypeVar("T")
 
 
@@ -615,9 +618,10 @@ def _shutdown_subprocesses(
         )
     for pid in remaining_pids:
         kill_process_tree(pid)
+    deadline = time.monotonic() + _KILLED_PROCESS_EXIT_TIMEOUT_S
     for proc in procs:
         if proc.is_alive():
-            proc.join()
+            proc.join(max(deadline - time.monotonic(), 0))
 
     logger.debug_once("[shutdown] Subprocess manager: complete")
 
@@ -784,11 +788,12 @@ def shutdown(procs: list[BaseProcess], timeout: float | None = None) -> None:
             pid,
         )
         kill_process_tree(pid)
-    # SIGKILL is asynchronous: return only once the processes are gone, so that
-    # their resources (e.g. GPU memory) are free for whatever runs next.
+    # SIGKILL is asynchronous: wait for the processes to exit, so that their
+    # resources (e.g. GPU memory) are free for whatever runs next.
+    deadline = time.monotonic() + _KILLED_PROCESS_EXIT_TIMEOUT_S
     for proc in procs:
         if proc.is_alive():
-            proc.join()
+            proc.join(max(deadline - time.monotonic(), 0))
 
     logger.debug_once("[shutdown] Process manager: complete")
 
