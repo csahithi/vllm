@@ -4,6 +4,8 @@ import multiprocessing
 import signal
 import time
 
+import psutil
+
 from vllm.v1.utils import shutdown
 
 
@@ -18,6 +20,12 @@ def test_shutdown_waits_for_force_killed_process():
     ready = ctx.Event()
     proc = ctx.Process(target=_ignore_sigterm, args=(ready,))
     proc.start()
-    assert ready.wait(30)
-    shutdown([proc], timeout=0.1)
-    assert proc.exitcode == -signal.SIGKILL
+    try:
+        assert ready.wait(30)
+        shutdown([proc], timeout=0.1)
+        # Before exitcode, which would reap a leftover zombie.
+        assert not psutil.pid_exists(proc.pid)
+        assert proc.exitcode == -signal.SIGKILL
+    finally:
+        proc.kill()
+        proc.join()

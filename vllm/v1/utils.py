@@ -789,7 +789,8 @@ def shutdown(procs: list[BaseProcess], timeout: float | None = None) -> None:
         )
         kill_process_tree(pid)
     # SIGKILL is asynchronous: wait for the processes to exit, so that their
-    # resources (e.g. GPU memory) are free for whatever runs next.
+    # resources (e.g. GPU memory) are free for whatever runs next. Their
+    # descendants (e.g. TP > 1 workers) are not waited for.
     deadline = time.monotonic() + _KILLED_PROCESS_EXIT_TIMEOUT_S
     for proc in procs:
         if proc.is_alive():
