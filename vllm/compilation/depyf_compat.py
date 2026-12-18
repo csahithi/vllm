@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Keep depyf usable against Inductor versions newer than its last release.
+"""Keep depyf 0.20.0 usable with newer Inductor and Python versions.
 
 `depyf.prepare_debug` replaces three torch functions with hooks of its own.
 Two of them tolerate new arguments, but `load_by_key_path` has its signature
@@ -19,6 +19,11 @@ Both of depyf's dump hooks also name their output after the current compiled
 function, which depyf reads by copying Dynamo's `itertools.count`. Python 3.14
 can no longer copy or pickle itertools objects, so that name is replaced too.
 
+depyf's decompiler also parses each jump target out of `argrepr`, which Python
+3.13+ `dis` renders as a label ("to L1"). The `ValueError` escapes depyf's
+handling of decompilation errors and aborts the compilation, so jump targets
+are read from `argval`, the target offset on every Python version.
+
 Route every depyf entry point through `prepare_debug` below so the patch is
 never missed.
 """
@@ -36,7 +41,6 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _patched = False
-_patched_fn_name = False
 
 _COUNT_REPR = re.compile(r"count\((-?\d+)(?:, .+)?\)")
 
@@ -54,6 +58,13 @@ def _current_compiled_fn_name() -> str:
     assert match is not None, f"unexpected counter {_unique_id_counter!r}"
     # torch.compile has already taken the current id, so step back one.
     return f"__compiled_fn_{int(match.group(1)) - 1}"
+
+
+def _jump_target(self: Any) -> int:
+    """`depyf.code_transform.Instruction.get_jump_target` reading `argval`."""
+    if not self.is_jump():
+        raise ValueError(f"Instruction {self.opname} does not have jump target")
+    return self.argval
 
 
 def _hook_accepts_inductor_keywords(hook: Callable[..., Any]) -> bool:
@@ -100,15 +111,15 @@ def _patch_load_by_key_path() -> None:
 
 def prepare_debug(dump_src_dir: str) -> AbstractContextManager[None]:
     """`depyf.prepare_debug` with the compatibility patches applied."""
-    global _patched, _patched_fn_name
+    global _patched
     import depyf
     import depyf.explain.enable_debugging as enable_debugging
     import depyf.explain.utils as depyf_utils
+    from depyf.code_transform import Instruction
 
-    if not _patched_fn_name:
-        # depyf's hooks import this from depyf.explain.utils at call time.
-        depyf_utils.get_current_compiled_fn_name = _current_compiled_fn_name
-        _patched_fn_name = True
+    # depyf's hooks import this from depyf.explain.utils at call time.
+    depyf_utils.get_current_compiled_fn_name = _current_compiled_fn_name
+    Instruction.get_jump_target = _jump_target
 
     if not _patched and not _hook_accepts_inductor_keywords(
         enable_debugging.patched_load_by_key_path

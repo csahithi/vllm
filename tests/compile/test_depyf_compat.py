@@ -90,3 +90,20 @@ def test_compiled_fn_name_tracks_dynamo_counter():
 
     name = depyf_compat._current_compiled_fn_name()
     assert name == f"__compiled_fn_{next(_unique_id_counter) - 1}"
+
+
+def test_decompiler_resolves_jump_targets(tmp_path):
+    # Python 3.13+ `dis` renders jump targets as labels ("to L1"), which
+    # depyf's own `get_jump_target` fails to parse as an offset.
+    from depyf.decompiler import Decompiler
+
+    def branch(x):
+        return 1 if x else 2
+
+    with depyf_compat.prepare_debug(str(tmp_path)):
+        instructions = Decompiler(branch).instructions
+
+    jumps = [inst for inst in instructions if inst.is_jump()]
+    assert jumps
+    offsets = {inst.offset for inst in instructions}
+    assert all(inst.get_jump_target() in offsets for inst in jumps)
