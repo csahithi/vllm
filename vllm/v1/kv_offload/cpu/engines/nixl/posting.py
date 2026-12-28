@@ -137,8 +137,10 @@ class Poster:
                     self._complete_job(job)
             except BaseException as e:  # noqa: BLE001 - the thread must not die
                 logger.exception("NIXL posting thread failed")
-                self._abandon(job, f"NIXL posting failed: {type(e).__name__}: {e}")
+                # Stop first: failing the job wakes its waiter, which may close
+                # the engine before a later stop marks the poster dead.
                 self.stop(e)
+                self._abandon(job, f"NIXL posting failed: {type(e).__name__}: {e}")
 
     def _post_job(self, job: Job) -> bool:
         """Post the job's requests. False when a fatal error stopped the engine."""
