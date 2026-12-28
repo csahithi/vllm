@@ -165,7 +165,11 @@ def _lamport_fill_neg_zero(device_ptr: int, size_bytes: int):
     n_floats = size_bytes // 4
     # torch preserves -0.0 in IEEE-754
     fill = torch.full((n_floats,), -0.0, dtype=torch.float32, device="cuda")
+    # The copy runs on the legacy default stream, which is not ordered with
+    # torch's current stream: wait for the fill, then for the copy.
+    torch.accelerator.synchronize()
     _cuda_memcpy_d2d(device_ptr, fill.data_ptr(), size_bytes)
+    torch.accelerator.synchronize()
     del fill
 
 
@@ -207,6 +211,8 @@ class LamportWorkspace:
         lamport_total = 3 * comm_size
         self._lamport = IpcBuffer(rank, world_size, lamport_total, process_group)
         _lamport_fill_neg_zero(self._lamport.local_ptr, lamport_total)
+        # No peer may write into a buffer before its owner has filled it.
+        torch.distributed.barrier(group=process_group)
 
         # 2) flag_buffer on device: int32[3] = {counter, unused, lamport_flag}
         #    counter  — used for block-level sync inside the kernel

@@ -279,6 +279,56 @@ def test_minimax_reduce_rms_qk(
     )
 
 
+@ensure_current_vllm_config()
+def _worker_lamport_workspace_init(local_rank: int, world_size: int, port: str):
+    from cuda.bindings import runtime as cudart
+
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.model_executor.layers.minimax_rms_norm.lamport_workspace import (
+        LamportWorkspace,
+    )
+
+    torch.accelerator.set_device_index(local_rank)
+    init_test_distributed_environment(
+        world_size, 1, local_rank, port, local_rank=local_rank
+    )
+    comm_size = LamportWorkspace.compute_comm_size_for_minimax(1, world_size)
+    # Keep torch's current stream busy so a fill not ordered after it shows.
+    torch.cuda._sleep(2_000_000_000)
+    ws = LamportWorkspace(local_rank, world_size, comm_size, get_tp_group().cpu_group)
+    lamport = torch.empty(3 * comm_size // 4, dtype=torch.int32)
+    torch.accelerator.synchronize()
+    (err,) = cudart.cudaMemcpy(
+        lamport.data_ptr(),
+        int(ws.workspace[2 * world_size + local_rank]),
+        lamport.nbytes,
+        cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+    )
+    assert err == cudart.cudaError_t.cudaSuccess, err
+    # -0.0f is 0x80000000, i.e. INT32_MIN.
+    unfilled = (lamport != torch.iinfo(torch.int32).min).sum().item()
+    assert unfilled == 0, f"{unfilled} of {lamport.numel()} words lack -0.0"
+    cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="CUDA required",
+)
+def test_lamport_workspace_init_fills_sentinel_behind_busy_stream():
+    """A slot missing the -0.0 sentinel reads as already written, which takes
+    the ranks out of lockstep until one waits forever for an erased write."""
+    world_size = 2
+    if current_platform.device_count() < world_size:
+        pytest.skip(f"Need >= {world_size} GPUs")
+    spawn(
+        _worker_lamport_workspace_init,
+        args=(world_size, str(get_open_port())),
+        nprocs=world_size,
+        join=True,
+    )
+
+
 @pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu())
     or not HAS_TRITON,
