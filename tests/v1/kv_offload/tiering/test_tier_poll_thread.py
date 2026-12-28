@@ -97,8 +97,10 @@ class _FakeTier(SecondaryTierManager):
         pass
 
     def serve_external_requests(self, parent: ParentManager) -> None:
-        self.serves += 1
+        # Record the thread first: a reader that sees serves rise must also
+        # see who served.
         self.serve_threads.add(threading.get_ident())
+        self.serves += 1
         if self.on_serve is not None:
             self.on_serve(parent)
         self.served.set()
@@ -206,15 +208,17 @@ def test_serves_while_the_scheduler_is_outside_the_lock(manager_and_tier):
     with manager.lock:
         manager.on_schedule_end(_EMPTY_SCHEDULE_END)
 
-    tier.served.clear()
     serves_before = tier.serves
 
     # Stand in for future.result(): the engine thread is blocked, holding
-    # nothing.
-    assert tier.served.wait(_SETTLE_S), (
+    # nothing. Wait on the count itself: a serve already in flight can set
+    # tier.served after a clear() without adding to it.
+    deadline = time.monotonic() + _SETTLE_S
+    while tier.serves <= serves_before and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert tier.serves > serves_before, (
         "tier was not serviced while the scheduler held no lock"
     )
-    assert tier.serves > serves_before
     assert tier.polls > 0
 
     scheduler_thread_id = threading.get_ident()
@@ -372,6 +376,42 @@ def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
             # The next step's first lookup still does its poll.
             manager.lookup([OffloadKey(b"\x02" * 8)], _CTX)[0]
             assert quiet.polls == 1
+    finally:
+        manager.shutdown()
+
+
+class _ServeOnStartManager(TieringOffloadingManager):
+    """Holds __init__ where the tier-poll thread starts until it has served."""
+
+    def _start_tier_poll_thread(self) -> None:
+        super()._start_tier_poll_thread()
+        tier = self.secondary_tiers[0]
+        assert isinstance(tier, _FakeTier)
+        self.served_on_start = tier.served.wait(_SETTLE_S)
+
+
+def test_tier_poll_thread_starts_on_a_constructed_manager(manager_lock):
+    """The thread enters the manager as soon as it starts.
+
+    A peer lookup served by its first round must find every field set, so
+    __init__ has to start it last.
+    """
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=8,
+        mmap_region=_mock_mmap_region(8),
+    )
+    tier = _LookingUpTier(
+        offloading_spec=MagicMock(),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="fake",
+    )
+    manager = _ServeOnStartManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[tier],
+    )
+    try:
+        assert manager.served_on_start, "first tier-poll round failed"
     finally:
         manager.shutdown()
 
@@ -590,7 +630,6 @@ def test_failure_burst_does_not_stop_the_thread(manager_and_tier):
     """
     manager, tier = manager_and_tier
     assert tier.served.wait(_SETTLE_S)
-    tier.served.clear()
     failures_left = 300
 
     def flaky(parent):
@@ -601,8 +640,16 @@ def test_failure_burst_does_not_stop_the_thread(manager_and_tier):
 
     tier.on_serve = flaky
 
+    # Wait on the counter, not tier.served: a serve already past its on_serve
+    # check when flaky was installed can still set the event.
+    deadline = time.monotonic() + _SETTLE_S * 10
+    while failures_left and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert failures_left == 0, "thread stopped retrying"
+    # Rounds run one at a time, so every serve from here on calls flaky after
+    # the burst, and the event can only mean a successful round.
+    tier.served.clear()
     assert tier.served.wait(_SETTLE_S * 10), "thread did not recover"
-    assert failures_left == 0
     assert _live_control_threads()
 
 

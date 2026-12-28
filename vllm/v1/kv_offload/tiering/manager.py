@@ -576,7 +576,6 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_poll_interval_s = tier_poll_interval_s
         self._tier_poll_stop = threading.Event()
         self._tier_poll_thread: threading.Thread | None = None
-        self._start_tier_poll_thread()
 
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
@@ -585,6 +584,9 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests whose promotion failed to allocate primary slots
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
+
+        # Last: the thread enters the manager as soon as it starts.
+        self._start_tier_poll_thread()
 
     @override
     def on_workers_ready(self) -> None:
