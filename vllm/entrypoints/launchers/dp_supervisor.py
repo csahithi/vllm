@@ -28,6 +28,7 @@ from vllm.utils.system_utils import (
     decorate_logs,
     kill_process_tree,
     set_process_title,
+    wait_for_exit,
 )
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
@@ -567,6 +568,7 @@ class DPSupervisor:
                 logger.warning("Shutdown await cancelled")
                 raise
         finally:
+            killed = []
             for process in self._processes:
                 pid = process.pid
                 if not process.is_alive() or pid is None:
@@ -582,7 +584,8 @@ class DPSupervisor:
                     psutil.NoSuchProcess,
                     psutil.AccessDenied,
                 ):
-                    kill_process_tree(pid)
+                    killed += kill_process_tree(pid)
+            await asyncio.to_thread(wait_for_exit, killed)
 
 
 def run_dp_supervisor(args: argparse.Namespace) -> None:

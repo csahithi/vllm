@@ -32,7 +32,12 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.usage.usage_lib import UsageContext, is_usage_stats_enabled, usage_message
 from vllm.utils.network_utils import ZmqListener, get_open_zmq_ipc_path, get_tcp_uri
-from vllm.utils.system_utils import decorate_logs, kill_process_tree, set_process_title
+from vllm.utils.system_utils import (
+    decorate_logs,
+    kill_process_tree,
+    set_process_title,
+    wait_for_exit,
+)
 from vllm.utils.torch_utils import PIN_MEMORY, TORCH_DTYPE_TO_NUMPY_DTYPE
 
 if TYPE_CHECKING:
@@ -43,9 +48,6 @@ if TYPE_CHECKING:
     from vllm.v1.engine.utils import CoreEngineActorManager, CoreEngineProcManager
 
 logger = init_logger(__name__)
-
-# Bound on waiting for SIGKILLed processes to exit, e.g. if stuck in the driver.
-_KILLED_PROCESS_EXIT_TIMEOUT_S = 60.0
 
 T = TypeVar("T")
 
@@ -636,12 +638,7 @@ def _shutdown_subprocesses(
             "[shutdown] Subprocess manager: force killing remaining processes count=%d",
             len(remaining_pids),
         )
-    for pid in remaining_pids:
-        kill_process_tree(pid)
-    deadline = time.monotonic() + _KILLED_PROCESS_EXIT_TIMEOUT_S
-    for proc in procs:
-        if proc.is_alive():
-            proc.join(max(deadline - time.monotonic(), 0))
+    wait_for_exit([p for pid in remaining_pids for p in kill_process_tree(pid)])
 
     logger.debug_once("[shutdown] Subprocess manager: complete")
 
@@ -804,20 +801,18 @@ def shutdown(procs: list[BaseProcess], timeout: float | None = None) -> None:
             "[shutdown] Process manager: force killing remaining processes count=%d",
             len(remaining_procs),
         )
+    killed = []
     for pid, proc_name in remaining_procs:
         logger.warning(
             "[shutdown] Process manager: force killing remaining process %s pid %d",
             proc_name,
             pid,
         )
-        kill_process_tree(pid)
-    # SIGKILL is asynchronous: wait for the processes to exit, so that their
-    # resources (e.g. GPU memory) are free for whatever runs next. Their
-    # descendants (e.g. TP > 1 workers) are not waited for.
-    deadline = time.monotonic() + _KILLED_PROCESS_EXIT_TIMEOUT_S
-    for proc in procs:
-        if proc.is_alive():
-            proc.join(max(deadline - time.monotonic(), 0))
+        killed += kill_process_tree(pid)
+    # SIGKILL is asynchronous: wait for the processes and their descendants
+    # (e.g. TP > 1 workers) to exit, so that their resources (e.g. GPU memory)
+    # are free for whatever runs next.
+    wait_for_exit(killed)
 
     logger.debug_once("[shutdown] Process manager: complete")
 

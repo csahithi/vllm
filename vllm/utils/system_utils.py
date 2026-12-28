@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import signal
 import sys
+import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 
@@ -238,17 +239,20 @@ def decorate_logs(
     set_vllm_process_name(process_name, skip_if_set=skip_if_decorated)
 
 
-def kill_process_tree(pid: int):
+def kill_process_tree(pid: int) -> list[psutil.Process]:
     """Kills all descendant processes of the given pid by sending SIGKILL.
 
     Args:
         pid (int): Process ID of the parent process
 
+    Returns:
+        The signalled processes, which may still be exiting (see `wait_for_exit`).
+
     """
     try:
         parent = psutil.Process(pid)
     except psutil.NoSuchProcess:
-        return
+        return []
 
     # Get all children recursively
     children = parent.children(recursive=True)
@@ -266,6 +270,32 @@ def kill_process_tree(pid: int):
     # Finally kill the parent
     with contextlib.suppress(ProcessLookupError):
         os.kill(pid, signal.SIGKILL)
+    return [*children, parent]
+
+
+def _has_exited(proc: psutil.Process) -> bool:
+    try:
+        # A zombie's other threads may still be releasing its resources.
+        return not proc.is_running() or (
+            proc.status() == psutil.STATUS_ZOMBIE and proc.num_threads() == 1
+        )
+    except psutil.NoSuchProcess:
+        return True
+
+
+def wait_for_exit(procs: list[psutil.Process], timeout: float = 60.0) -> None:
+    """Wait up to `timeout` seconds for `procs` to exit, without reaping them."""
+    deadline = time.monotonic() + timeout
+    while (procs := [p for p in procs if not _has_exited(p)]) and (
+        time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    if procs:
+        logger.warning(
+            "[shutdown] processes still exiting after %.0fs: pids=%s",
+            timeout,
+            [p.pid for p in procs],
+        )
 
 
 # Resource utilities
